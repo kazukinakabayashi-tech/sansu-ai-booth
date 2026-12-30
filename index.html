@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>明日の算数 AIブース</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<style>
+:root{--board:#1f4d3f;--chalk:#fbfdf8;--yellow:#ffe27a;--paper:#eef3ef;--card:#fff;--ink:#17261f;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--paper:#111a16;--card:#1b2821;--ink:#eaf2ec;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;display:flex;flex-direction:column;background:var(--paper);color:var(--ink);font:16px/1.7 "Hiragino Maru Gothic ProN","BIZ UDGothic",sans-serif}
+header{background:var(--board);color:var(--chalk);padding:10px 16px;border-bottom:8px solid #b98a52;display:flex;justify-content:space-between;align-items:center;gap:8px}
+h1{font-size:1.25rem;margin:0}
+main{flex:1;overflow-y:auto;padding:16px;width:100%;max-width:760px;margin:0 auto}
+button{font:inherit;font-weight:700;border:2px solid var(--board);border-radius:12px;background:var(--card);color:var(--ink);padding:10px 16px;cursor:pointer}
+button:focus-visible,input:focus-visible{outline:3px solid #e8a800;outline-offset:2px}
+.primary{background:var(--yellow);color:#17261f;border-color:var(--yellow)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 20px}
+.q{font-size:1.2rem;font-weight:700;margin:0}
+.msg{padding:12px 16px;border-radius:14px;margin:10px 0;white-space:pre-wrap;background:var(--card)}
+.me{background:var(--board);color:var(--chalk);margin-left:15%}
+footer{padding:8px 16px 12px;width:100%;max-width:760px;margin:0 auto}
+form{display:flex;gap:8px}
+input{flex:1;min-width:0;font:inherit;padding:10px;border-radius:12px;border:2px solid var(--board);background:var(--card);color:var(--ink)}
+small{display:block;opacity:.75;margin-top:4px}
+dialog{border:0;border-radius:18px;max-width:420px;width:92%;background:#fff;color:#17261f;text-align:center}
+dialog::backdrop{background:#000a}
+#qr svg{width:100%;max-width:280px;height:auto}
+#phrase{text-align:left;font-size:.9rem;background:#eef3ef;padding:10px;border-radius:10px;white-space:pre-wrap}
+.actions{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:12px}
+.btn-link{display:inline-block;text-decoration:none;font:inherit;font-weight:700;border:2px solid var(--board);border-radius:12px;background:#eef3ef;color:#17261f;padding:10px 16px}
+</style>
+</head>
+<body>
+<header><h1>明日の算数、AIと30秒で準備</h1><button id="reset">次の人へ</button></header>
+<main id="log" aria-live="polite"></main>
+<footer>
+  <form id="form">
+    <button type="button" id="mic" aria-label="声で入力">🎤</button>
+    <input id="text" placeholder="例：うちのクラスは図が苦手です" autocomplete="off">
+    <button>送る</button>
+  </form>
+  <small>児童の名前は入れないでください。計算や答えは先生が確かめてください。</small>
+</footer>
+<dialog id="take">
+  <h2>帰り道で、もう一度</h2>
+  <p>スマホのカメラで読み取ると、GoogleのAIモードが開きます。学年と単元を変えれば何度でも使えます。</p>
+  <div id="qr"></div>
+  <p id="phrase"></p>
+  <div class="actions">
+    <a id="openAi" class="btn-link" href="#" target="_blank" rel="noopener noreferrer">AIモードで開く</a>
+    <button id="copy">文をコピー</button>
+    <button id="close" class="primary">閉じる</button>
+  </div>
+</dialog>
+<script>
+const UNITS = {
+  1:["いくつといくつ","繰り上がりのたし算","繰り下がりのひき算","かたち"],
+  2:["かけ算九九","筆算（たし算・ひき算）","長さ・かさ","時こくと時間"],
+  3:["わり算","あまりのあるわり算","分数","円と球"],
+  4:["わり算の筆算","角の大きさ","面積","小数"],
+  5:["小数のかけ算・わり算","分数のたし算・ひき算","単位量あたり","割合"],
+  6:["分数のかけ算・わり算","比","比例と反比例","円の面積"]
+};
+const AIMS = ["導入","つまずきへの対応","練習問題"];
+const FOLLOWUPS = {
+  "導入":["別の導入にして","苦手な子向けに直して","子どもの反応を増やして"],
+  "つまずきへの対応":["誤答をもっと挙げて","図や具体物の声かけにして","苦手な子向けに直して"],
+  "練習問題":["もう1セット作って","難しめを1問足して","つまずきやすい所を教えて"]
+};
+const SYSTEM = "あなたは小学校の算数授業づくりを手伝うアシスタントです。先生がそのまま使える具体的な言葉で、日本語300字程度で答えてください。Markdown記号（**や#）は使わないこと。計算は確かめてから示すこと。";
+
+const $ = id => document.getElementById(id);
+const log = $("log");
+let session = 0, busy = false, history = [], phrase = "", qrPhrase = "", currentAim = "導入", aborter = null;
+
+function add(tag, text, cls){
+  const el = document.createElement(tag);
+  if(text) el.textContent = text;
+  if(cls) el.className = cls;
+  log.appendChild(el);
+  log.scrollTop = log.scrollHeight;
+  return el;
+}
+function chips(labels, onPick){
+  const box = add("div","","chips");
+  labels.forEach(label=>{
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.onclick = ()=>{ if(busy) return; box.remove(); onPick(label); };
+    box.appendChild(b);
+  });
+  log.scrollTop = log.scrollHeight;
+}
+function step(question, labels, onPick){
+  add("p",question,"q");
+  chips(labels, v=>{ add("div",v,"msg me"); onPick(v); });
+}
+function start(){
+  session++; busy = false; history = []; phrase = ""; qrPhrase = ""; currentAim = "導入";
+  if(aborter) aborter.abort();
+  log.innerHTML = ""; $("text").value = ""; $("take").close();
+  step("何年生の算数ですか？", ["1年","2年","3年","4年","5年","6年"], grade=>{
+    step("どの単元ですか？", UNITS[parseInt(grade)], unit=>{
+      step("何を準備しますか？", AIMS, aim=>{
+        currentAim = aim;
+        const three = aim === "練習問題"
+          ? "①やさしい・ふつう・挑戦の3問と答え ②予想される誤答 ③誤答への声かけ"
+          : "①最初の発問 ②予想される子どもの考え（誤答も） ③誤答への切り返し";
+        phrase = `小学${grade}の算数「${unit}」の授業をします。${aim}について、${three}を短く教えてください。`;
+        qrPhrase = `小学${grade}算数「${unit}」の${aim}の発問と誤答例を短く教えて`;
+        ask(phrase);
+      });
+    });
+  });
+}
+async function call(contents, signal){
+  try{
+    const res = await fetch("/api/gemini", {
+      method: "POST",
+      signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents,
+        systemInstruction: { parts: [{ text: SYSTEM }] }
+      })
+    });
+    if(!res.ok) return null;
+    const data = await res.json();
+    const text = (data.candidates?.[0]?.content?.parts || [])
+      .filter(p => !p.thought)
+      .map(p => p.text || "")
+      .join("");
+    if(text) return text.replace(/\*\*|^#+\s*/gm, "");
+  }catch(e){
+    if(signal.aborted) return null;
+  }
+  return null;
+}
+async function ask(prompt){
+  if(busy) return;
+  busy = true;
+  const mine = session;
+  const ctrl = aborter = new AbortController();
+  const timer = setTimeout(()=>ctrl.abort(), 30000);
+  const wait = add("div","考えています…","msg");
+  const contents = [...history, {role:"user",parts:[{text:prompt}]}];
+  const reply = await call(contents, ctrl.signal);
+  clearTimeout(timer);
+  if(mine !== session) return;
+  busy = false;
+  if(!reply){
+    wait.textContent = "回答を受け取れませんでした。通信を確認して、もう一度送ってください。";
+    chips(["もう一度送る"], ()=>{ wait.remove(); ask(prompt); });
+    return;
+  }
+  history = [...contents, {role:"model",parts:[{text:reply}]}];
+  wait.textContent = reply;
+  wait.scrollIntoView({block:"start"});
+  const top = log.scrollTop;
+  const nextChips = FOLLOWUPS[currentAim] || ["苦手な子向けに直して","別の導入にして","誤答をもっと挙げて"];
+  chips(nextChips, v=>{ add("div",v,"msg me"); ask(v); });
+  const take = add("button","📱 この頼み方を持ち帰る","primary");
+  take.onclick = showTake;
+  log.scrollTop = top;
+}
+function showTake(){
+  const text = phrase || "小学○年の算数「単元名」で、子どもがつまずきそうな所を3つ教えてください。";
+  const shortText = qrPhrase || "小学算数で子どもがつまずきやすい所を3つ教えて";
+  const aiModeUrl = `https://www.google.com/search?udm=50&q=${encodeURIComponent(shortText)}`;
+  $("phrase").textContent = text;
+  $("openAi").href = aiModeUrl;
+  try{
+    qrcode.stringToBytes = qrcode.stringToBytesFuncs["UTF-8"];
+    const qr = qrcode(0,"L");
+    qr.addData(aiModeUrl); qr.make();
+    $("qr").innerHTML = qr.createSvgTag({cellSize:4, margin:16, scalable:true});
+  }catch(e){ $("qr").textContent = "QRコードを作れませんでした。下の文を写真に撮ってください。"; }
+  $("copy").textContent = "文をコピー";
+  $("take").showModal();
+}
+$("copy").onclick = async ()=>{
+  const text = $("phrase").textContent;
+  try{
+    await navigator.clipboard.writeText(text);
+    $("copy").textContent = "コピーしました";
+  }catch(e){
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try{ document.execCommand("copy"); $("copy").textContent = "コピーしました"; }
+    catch(err){ $("copy").textContent = "コピーできません。写真に撮ってください"; }
+    ta.remove();
+  }
+};
+$("close").onclick = ()=>$("take").close();
+$("reset").onclick = start;
+$("form").onsubmit = e=>{
+  e.preventDefault();
+  const v = $("text").value.trim();
+  if(!v || busy) return;
+  $("text").value = "";
+  add("div",v,"msg me");
+  ask(v);
+};
+$("mic").onclick = ()=>{
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(!SR){ $("text").placeholder = "この端末は声の入力に非対応です。文字で入力してください"; return; }
+  const rec = new SR(), mine = session;
+  rec.lang = "ja-JP";
+  rec.onstart = ()=>$("mic").textContent = "聞いています";
+  rec.onend = ()=>$("mic").textContent = "🎤";
+  rec.onresult = e=>{
+    if(mine !== session) return;
+    const transcript = Array.from(e.results).map(r=>r[0]?.transcript || "").join("");
+    if(transcript) $("text").value = transcript;
+  };
+  rec.start();
+};
+start();
+</script>
+</body>
+</html>
